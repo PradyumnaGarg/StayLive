@@ -2,7 +2,7 @@
 
 > StayLive is a free, open-source (MIT) macOS app that turns any video into a live wallpaper for the Mac desktop, the lock screen and the screen saver, with sound. It needs no account, makes no network connections and has no subscription or in-app purchases.
 
-- Website: https://pradyumnagarg.github.io/StayLive/
+- Website: https://staylive.pradyumnagarg.com/
 - Download (latest .dmg): https://github.com/PradyumnaGarg/StayLive/releases/latest
 - Source code: https://github.com/PradyumnaGarg/StayLive
 - Author: Pradyumna Garg (https://github.com/PradyumnaGarg)

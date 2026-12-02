@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://pradyumnagarg.github.io/StayLive/"><b>Website</b></a> ·
+  <a href="https://staylive.pradyumnagarg.com/"><b>Website</b></a> ·
   <a href="https://github.com/PradyumnaGarg/StayLive/releases/latest"><b>Download</b></a>
 </p>
 

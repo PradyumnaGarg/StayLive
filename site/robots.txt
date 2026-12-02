@@ -25,4 +25,4 @@ Allow: /
 User-agent: Applebot-Extended
 Allow: /
 
-Sitemap: https://pradyumnagarg.github.io/StayLive/sitemap.xml
+Sitemap: https://staylive.pradyumnagarg.com/sitemap.xml
