@@ -8,6 +8,9 @@ final class WallpaperWindow: NSWindow {
     private let player = AVQueuePlayer()
     private var looper: AVPlayerLooper?
     private let playerLayer = AVPlayerLayer()
+    private var endObserver: NSObjectProtocol?
+    var onClipEnd: ((WallpaperWindow) -> Void)?
+    var isPlaying: Bool { player.rate != 0 }
 
     init(screen: NSScreen) {
         screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? 0
@@ -32,9 +35,34 @@ final class WallpaperWindow: NSWindow {
         player.isMuted = true
         player.preventsDisplaySleepDuringVideoPlayback = false
         setFrame(screen.frame, display: true)
+
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let item = note.object as? AVPlayerItem, self.player.items().contains(item) else { return }
+            self.onClipEnd?(self)
+        }
     }
 
-    func load(_ url: URL?) {
+    deinit { endObserver.map(NotificationCenter.default.removeObserver) }
+
+    func load(_ url: URL?, fade: Bool = false) {
+        guard fade, url != nil, player.currentItem != nil else { swap(to: url); return }
+        let wasPlaying = player.rate != 0
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.45)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self else { return }
+            self.swap(to: url)
+            if wasPlaying { self.player.play() }
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.6)
+            self.playerLayer.opacity = 1
+            CATransaction.commit()
+        }
+        playerLayer.opacity = 0
+        CATransaction.commit()
+    }
+
+    private func swap(to url: URL?) {
         player.pause()
         looper?.disableLooping()
         looper = nil
@@ -59,6 +87,8 @@ final class DesktopController: ObservableObject {
     static let shared = DesktopController()
 
     @Published private(set) var currentID: UUID?
+    @Published private(set) var playlistID: UUID?
+    private var sequence = PlaylistSequence()
     @Published private(set) var isUserPaused = UserDefaults.standard.bool(forKey: "userPaused")
     @Published private(set) var isPlaying = false
     @Published var pauseOnBattery = UserDefaults.standard.bool(forKey: "pauseOnBattery") {
@@ -83,6 +113,12 @@ final class DesktopController: ObservableObject {
 
     private init() {
         if let s = UserDefaults.standard.string(forKey: "desktopWallpaperID") { currentID = UUID(uuidString: s) }
+        if let s = UserDefaults.standard.string(forKey: "desktopPlaylistID"), let p = PlaylistStore.shared.playlist(UUID(uuidString: s)) {
+            playlistID = p.id
+            resetSequence(p, startingAt: currentID)
+            currentID = sequence.current
+            UserDefaults.standard.set(currentID?.uuidString, forKey: "desktopWallpaperID")
+        }
     }
 
     func start() {
@@ -119,11 +155,62 @@ final class DesktopController: ObservableObject {
 
     func setWallpaper(_ id: UUID?, announce: Bool = true) {
         previewID = nil
+        playlistID = nil
+        UserDefaults.standard.removeObject(forKey: "desktopPlaylistID")
         currentID = id
         UserDefaults.standard.set(id?.uuidString, forKey: "desktopWallpaperID")
         loadWindows()
         if announce, let w = LibraryStore.shared.item(id) {
             ToastCenter.shared.show("Desktop set to \(w.name)", symbol: "desktopcomputer")
+        }
+    }
+
+    func setPlaylist(_ p: Playlist, announce: Bool = true) {
+        previewID = nil
+        playlistID = p.id
+        UserDefaults.standard.set(p.id.uuidString, forKey: "desktopPlaylistID")
+        resetSequence(p, startingAt: nil)
+        showCurrent(fade: false)
+        if announce {
+            ToastCenter.shared.show("Desktop playing \(p.name)",
+                                    message: "\(p.itemIDs.count) videos, changing \(p.changeEvery == .afterEach ? "after each video" : "every \(p.changeEvery.shortLabel)").",
+                                    symbol: "play.square.stack")
+        }
+    }
+
+    func playlistChanged() {
+        guard let p = PlaylistStore.shared.playlist(playlistID) else { return }
+        let valid = PlaylistStore.shared.wallpapers(in: p).map(\.id)
+        if let currentID, valid.contains(currentID) {
+            resetSequence(p, startingAt: currentID)
+        } else {
+            resetSequence(p, startingAt: nil)
+            showCurrent(fade: true)
+        }
+    }
+
+    func skip() {
+        guard let p = PlaylistStore.shared.playlist(playlistID) else { return }
+        sequence.advance(shuffle: p.shuffle)
+        showCurrent(fade: true)
+    }
+
+    private func resetSequence(_ p: Playlist, startingAt start: UUID?) {
+        sequence.reset(PlaylistStore.shared.wallpapers(in: p).map(\.id), shuffle: p.shuffle, startingAt: start)
+    }
+
+    private func showCurrent(fade: Bool) {
+        guard previewID == nil else { return }
+        currentID = sequence.current
+        UserDefaults.standard.set(currentID?.uuidString, forKey: "desktopWallpaperID")
+        loadWindows(fade: fade)
+    }
+
+    private func clipEnded(from window: WallpaperWindow) {
+        guard window === windows.first(where: \.isPlaying), previewID == nil, let p = PlaylistStore.shared.playlist(playlistID),
+              let w = LibraryStore.shared.item(currentID) else { return }
+        if sequence.clipEnded(duration: w.duration, interval: p.changeEvery, shuffle: p.shuffle) {
+            showCurrent(fade: true)
         }
     }
 
@@ -140,9 +227,9 @@ final class DesktopController: ObservableObject {
                                 symbol: "eye", style: .info)
     }
 
-    private func loadWindows() {
+    private func loadWindows(fade: Bool = false) {
         let url = LibraryStore.shared.item(previewID ?? currentID).map { LibraryStore.shared.videoURL($0) }
-        windows.forEach { $0.load(url) }
+        windows.forEach { $0.load(url, fade: fade) }
         applyAudio()
         updatePlayback()
     }
@@ -166,6 +253,7 @@ final class DesktopController: ObservableObject {
         windows = NSScreen.screens.map { WallpaperWindow(screen: $0) }
         let url = LibraryStore.shared.item(previewID ?? currentID).map { LibraryStore.shared.videoURL($0) }
         for w in windows {
+            w.onClipEnd = { [weak self] w in MainActor.assumeIsolated { self?.clipEnded(from: w) } }
             w.load(url)
             w.orderBack(nil)
             NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged),

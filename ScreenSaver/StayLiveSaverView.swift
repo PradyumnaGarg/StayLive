@@ -65,17 +65,73 @@ final class StayLiveSaverView: ScreenSaverView {
 
     required init?(coder: NSCoder) { super.init(coder: coder) }
 
+    private var clips: [(url: URL, duration: Double)] = []
+    private var order: [Int] = []
+    private var position = 0
+    private var playedSeconds: Double = 0
+    private var interval: Double = 0
+    private var shuffle = false
+    private var endObserver: NSObjectProtocol?
+
     private func load() {
         guard let resources = Bundle(for: Self.self).resourceURL,
-              let settings = NSDictionary(contentsOf: resources.appendingPathComponent("settings.plist")) as? [String: Any],
-              let name = settings["video"] as? String else { return }
-        let url = resources.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+              let settings = NSDictionary(contentsOf: resources.appendingPathComponent("settings.plist")) as? [String: Any] else { return }
+        let names = settings["videos"] as? [String] ?? (settings["video"] as? String).map { [$0] } ?? []
+        let durations = settings["durations"] as? [Double] ?? []
+        clips = names.enumerated().compactMap { i, name in
+            let url = resources.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (url, durations.indices.contains(i) ? durations[i] : 0)
+        }
+        guard !clips.isEmpty else { return }
+        interval = Double(settings["interval"] as? Int ?? 0)
+        shuffle = settings["shuffle"] as? Bool ?? false
+        order = Array(clips.indices)
+        if shuffle { order.shuffle() }
+        show(order[0])
+        if clips.count > 1 {
+            endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self, let item = note.object as? AVPlayerItem, self.player.items().contains(item) else { return }
+                self.clipEnded()
+            }
+        }
         soundEnabled = settings["sound"] as? Bool ?? false
         player.isMuted = true
         targetVolume = Float(settings["volume"] as? Double ?? 0.6)
         player.volume = targetVolume
+    }
+
+    private func show(_ index: Int) {
+        looper?.disableLooping()
+        looper = nil
+        player.removeAllItems()
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: clips[index].url))
+    }
+
+    private func clipEnded() {
+        playedSeconds += clips[order[position]].duration
+        guard interval == 0 || playedSeconds >= interval else { return }
+        playedSeconds = 0
+        position += 1
+        if position >= order.count {
+            let last = order.last
+            if shuffle { order.shuffle(); if order.first == last, order.count > 1 { order.swapAt(0, order.count - 1) } }
+            position = 0
+        }
+        let wasPlaying = player.rate != 0
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.45)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self else { return }
+            self.show(self.order[self.position])
+            if wasPlaying { self.player.play() }
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.6)
+            self.playerLayer.opacity = 1
+            CATransaction.commit()
+        }
+        playerLayer.opacity = 0
+        CATransaction.commit()
     }
 
     private var targetVolume: Float = 0.6
@@ -180,6 +236,7 @@ final class StayLiveSaverView: ScreenSaverView {
     }
 
     deinit {
+        endObserver.map(NotificationCenter.default.removeObserver)
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)

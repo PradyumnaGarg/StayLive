@@ -116,7 +116,8 @@ final class LibraryStore: ObservableObject {
         thumbnailCache[w.id] = nil
         items.removeAll { $0.id == w.id }
         save()
-        if DesktopController.shared.currentID == w.id { DesktopController.shared.setWallpaper(nil) }
+        PlaylistStore.shared.wallpaperRemoved(w.id)
+        if DesktopController.shared.currentID == w.id, DesktopController.shared.playlistID == nil { DesktopController.shared.setWallpaper(nil) }
         LockScreenController.shared.wallpaperRemoved(w.id)
     }
 

@@ -278,6 +278,7 @@ final class LockScreenController: ObservableObject {
     @Published private(set) var aerialName: String?
     @Published private(set) var catalogEnabled = false
     @Published private(set) var catalogCount = 0
+    @Published private(set) var pendingPlaylistID: UUID?
 
     private var cancelToken = CancelToken()
     private let installQueue = DispatchQueue(label: "StayLive.install")
@@ -301,6 +302,72 @@ final class LockScreenController: ObservableObject {
         }
     }
 
+    private func catalogPlaylists() -> [CatalogPlaylist] {
+        PlaylistStore.shared.playlists.map { CatalogPlaylist(id: $0.id, name: $0.name, entryIDs: $0.itemIDs) }
+    }
+
+    func playlistsChanged() {
+        if catalogEnabled { resyncCatalog(restart: true) }
+    }
+
+    func isPlaylistReady(_ p: Playlist) -> Bool {
+        PlaylistStore.shared.wallpapers(in: p).allSatisfy { w in
+            library.aerialURL(w).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        }
+    }
+
+    func applyPlaylist(_ p: Playlist) {
+        let items = PlaylistStore.shared.wallpapers(in: p)
+        guard !items.isEmpty else { return }
+        pendingPlaylistID = p.id
+        let missing = items.filter { w in
+            !(library.aerialURL(w).map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+        }
+        guard missing.isEmpty else {
+            for w in missing where convertingID != w.id && !queue.contains(w.id) { queue.append(w.id) }
+            ToastCenter.shared.show("Preparing \(p.name) for the lock screen",
+                                    message: "\(missing.count) video\(missing.count == 1 ? "" : "s") to convert, about \(Self.durationText(missing.map(remainingSeconds).max() ?? 0)). You'll be told when it's ready.",
+                                    symbol: "hourglass", style: .info)
+            startNextConversion()
+            return
+        }
+        finishPlaylist(p)
+    }
+
+    private func finishPlaylist(_ p: Playlist) {
+        pendingPlaylistID = nil
+        let entries = catalogEntries()
+        let playlists = catalogPlaylists()
+        let wasEnabled = AerialCatalog.isEnabled
+        installQueue.async { [weak self] in
+            let result: Result<Bool, Error> = Result {
+                guard AerialCatalog.isAvailable else { throw LockScreenError.installFailed("This Mac's Aerial list wasn't found, so playlists can't rotate on the lock screen.") }
+                try AerialCatalog.sync(entries, playlists: playlists)
+                UserDefaults.standard.set(Date(), forKey: "catalogSyncedAppleList")
+                let start = Date()
+                AerialFiles.restartWallpaperAgent()
+                if wasEnabled || AerialCatalog.overrideWasHonored(since: start) { return true }
+                AerialCatalog.disable()
+                AerialFiles.restartWallpaperAgent()
+                return false
+            }
+            Task { @MainActor in
+                guard let self else { return }
+                self.refresh()
+                switch result {
+                case .failure(let e): self.errorMessage = e.localizedDescription
+                case .success(false):
+                    self.errorMessage = "This version of macOS didn't accept StayLive's Aerials, so playlists can't rotate on the lock screen. Single videos still work."
+                case .success(true):
+                    ToastCenter.shared.show("\(p.name) is ready for the lock screen",
+                                            message: "In Wallpaper settings, choose “Shuffle \(p.name)” and pick how often it changes.",
+                                            symbol: "lock.fill", notify: true)
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension")!)
+                }
+            }
+        }
+    }
+
     private func mergeAppleListIfUpdated() {
         guard catalogEnabled,
               let modified = try? FileManager.default.attributesOfItem(atPath: AerialCatalog.appleManifest.path)[.modificationDate] as? Date
@@ -312,9 +379,10 @@ final class LockScreenController: ObservableObject {
 
     func resyncCatalog(restart: Bool) {
         let entries = catalogEntries()
+        let playlists = catalogPlaylists()
         installQueue.async {
             guard AerialCatalog.isEnabled else { return }
-            try? AerialCatalog.sync(entries)
+            try? AerialCatalog.sync(entries, playlists: playlists)
             UserDefaults.standard.set(Date(), forKey: "catalogSyncedAppleList")
             if restart { AerialFiles.restartWallpaperAgent() }
         }
@@ -323,9 +391,10 @@ final class LockScreenController: ObservableObject {
     func wallpaperRemoved(_ id: UUID) {
         guard catalogEnabled else { return }
         let entries = catalogEntries().filter { $0.id != id }
+        let playlists = catalogPlaylists()
         let wasSelected = aerialID == id.uuidString
         installQueue.async { [weak self] in
-            try? AerialCatalog.sync(entries)
+            try? AerialCatalog.sync(entries, playlists: playlists)
             if wasSelected { try? AerialCatalog.select(assetID: AerialCatalog.previousAppleAssetID()) }
             AerialFiles.restartWallpaperAgent()
             Task { @MainActor in self?.refresh() }
@@ -336,13 +405,14 @@ final class LockScreenController: ObservableObject {
         guard !UserDefaults.standard.bool(forKey: "didMigrateToAerialCatalog") else { return }
         UserDefaults.standard.set(true, forKey: "didMigrateToAerialCatalog")
         let entries = catalogEntries()
+        let playlists = catalogPlaylists()
         let selected = aerialID
         let owner = selected.flatMap { AerialFiles.getXattr(AerialCatalog.videoURL($0), AerialFiles.markerKey) }
             .flatMap { String(data: $0, encoding: .utf8) }
         installQueue.async { [weak self] in
             var changed = Self.restoreReplacedAppleVideos()
             if AerialCatalog.isEnabled {
-                try? AerialCatalog.sync(entries)
+                try? AerialCatalog.sync(entries, playlists: playlists)
                 if let selected, let owner, owner != selected, entries.contains(where: { $0.id.uuidString == owner }) {
                     try? AerialCatalog.select(assetID: owner)
                 }
@@ -441,6 +511,7 @@ final class LockScreenController: ObservableObject {
 
     func cancel(_ id: UUID) {
         if requestedID == id { requestedID = nil }
+        if let p = PlaylistStore.shared.playlist(pendingPlaylistID), p.itemIDs.contains(id) { pendingPlaylistID = nil }
         if convertingID == id { cancelToken.set(true) } else { queue.removeAll { $0 == id } }
     }
 
@@ -483,6 +554,8 @@ final class LockScreenController: ObservableObject {
         conversionStart = nil
         if requestedID == id {
             install(id, from: outURL)
+        } else if let p = PlaylistStore.shared.playlist(pendingPlaylistID), PlaylistStore.shared.wallpapers(in: p).contains(where: { $0.id == id }) {
+            if isPlaylistReady(p) { finishPlaylist(p) }
         } else if let w = library.item(id) {
             ToastCenter.shared.show("\(w.name) is ready for the lock screen", message: "Apply it any time; it switches instantly.",
                                     symbol: "lock.fill", notify: true)
@@ -497,6 +570,7 @@ final class LockScreenController: ObservableObject {
                                     symbol: "exclamationmark.triangle.fill", style: .error, notify: true)
         }
         if requestedID == id { requestedID = nil }
+        if let p = PlaylistStore.shared.playlist(pendingPlaylistID), p.itemIDs.contains(id) { pendingPlaylistID = nil }
         convertingID = nil
         conversionStart = nil
         startNextConversion()
@@ -505,11 +579,12 @@ final class LockScreenController: ObservableObject {
     private func install(_ id: UUID, from url: URL) {
         installingID = id
         let entries = catalogEntries()
+        let playlists = catalogPlaylists()
         let legacyTarget = aerialID
         installQueue.async { [weak self] in
             let result: Result<Bool, Error> = Result {
                 if AerialCatalog.isAvailable {
-                    try AerialCatalog.sync(entries)
+                    try AerialCatalog.sync(entries, playlists: playlists)
                     UserDefaults.standard.set(Date(), forKey: "catalogSyncedAppleList")
                     try AerialCatalog.select(assetID: id.uuidString)
                     let start = Date()

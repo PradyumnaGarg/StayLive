@@ -10,10 +10,12 @@ struct StayLiveApp: App {
     @StateObject private var nav = AppNavigation.shared
     @StateObject private var builtIns = BuiltInLibrary.shared
     @StateObject private var toasts = ToastCenter.shared
+    @StateObject private var playlists = PlaylistStore.shared
 
     var body: some Scene {
         Window("StayLive", id: "library") {
             RootView()
+                .environmentObject(playlists)
                 .environmentObject(nav)
                 .environmentObject(builtIns)
                 .environmentObject(toasts)
@@ -35,6 +37,7 @@ struct StayLiveApp: App {
 
         MenuBarExtra {
             MenuBarView()
+                .environmentObject(playlists)
                 .environmentObject(library)
                 .environmentObject(desktop)
                 .environmentObject(lockScreen)

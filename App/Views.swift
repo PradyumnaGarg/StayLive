@@ -21,6 +21,8 @@ final class LoopingPlayerNSView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
@@ -175,12 +177,13 @@ struct WallpaperCard: View {
 }
 
 enum AppSection: String, Hashable, CaseIterable {
-    case home, library
+    case home, library, playlists
 
     var title: String {
         switch self {
         case .home: return "Home"
         case .library: return "Library"
+        case .playlists: return "Playlists"
         }
     }
 
@@ -188,6 +191,7 @@ enum AppSection: String, Hashable, CaseIterable {
         switch self {
         case .home: return "house.fill"
         case .library: return "square.grid.2x2.fill"
+        case .playlists: return "play.square.stack.fill"
         }
     }
 }
@@ -240,6 +244,12 @@ final class AppNavigation: ObservableObject {
     @Published var showDetails = false
     @Published var showSettings = false
     @Published var filter: LibraryFilter = .all
+    @Published var playlistID: UUID?
+
+    func openPlaylist(_ p: Playlist) {
+        section = .playlists
+        playlistID = p.id
+    }
 
     func open(_ w: Wallpaper) {
         section = .library
@@ -263,6 +273,7 @@ struct RootView: View {
             switch nav.section {
             case .home: HomeView(importing: $importing)
             case .library: LibraryPage(importing: $importing)
+            case .playlists: PlaylistsPage()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -643,6 +654,7 @@ struct FeaturedHero: View {
 }
 
 struct NowShowing: View {
+    @EnvironmentObject private var playlists: PlaylistStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var desktop: DesktopController
     @EnvironmentObject private var lockScreen: LockScreenController
@@ -652,29 +664,47 @@ struct NowShowing: View {
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
-            WallpaperTile(wallpaper: library.item(desktop.currentID), label: "Desktop", labelSymbol: "desktopcomputer",
+            let desktopPlaylist = playlists.playlist(desktop.playlistID)
+            WallpaperTile(wallpaper: library.item(desktop.currentID),
+                          label: desktopPlaylist.map { "Desktop · \($0.name)" } ?? "Desktop",
+                          labelSymbol: desktopPlaylist == nil ? "desktopcomputer" : "play.square.stack",
                           fallbackTitle: "Nothing playing",
                           caption: desktop.currentID == nil ? "Pick one from your library"
                               : (desktop.isPlaying ? "Playing" : (desktop.isUserPaused ? "Paused" : "Idle")))
                 .overlay(alignment: .topTrailing) {
                     if desktop.currentID != nil {
-                        Button { desktop.togglePause() } label: {
-                            Image(systemName: desktop.isUserPaused ? "play.fill" : "pause.fill")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 28, height: 28)
-                                .background(.ultraThinMaterial, in: Circle())
+                        HStack(spacing: 6) {
+                            if desktopPlaylist != nil {
+                                Button { desktop.skip() } label: {
+                                    Image(systemName: "forward.fill")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 28, height: 28)
+                                        .background(.ultraThinMaterial, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Next video")
+                            }
+                            Button { desktop.togglePause() } label: {
+                                Image(systemName: desktop.isUserPaused ? "play.fill" : "pause.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(width: 28, height: 28)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(desktop.isUserPaused ? "Resume desktop" : "Pause desktop")
                         }
-                        .buttonStyle(.plain)
                         .padding(10)
-                        .help(desktop.isUserPaused ? "Resume desktop" : "Pause desktop")
                     }
                 }
             WallpaperTile(wallpaper: library.item(lockScreen.installedID), label: "Lock Screen", labelSymbol: "lock.fill",
                           fallbackTitle: lockScreen.aerialName.map { "Apple \($0)" } ?? "Apple default",
                           caption: lockScreen.convertingID.flatMap { library.item($0) }
                               .map { "Converting \($0.name)… \(Int(lockScreen.progress * 100))%" })
-            WallpaperTile(wallpaper: library.item(screenSaver.currentID), label: "Screen Saver", labelSymbol: "sparkles.tv",
-                          fallbackTitle: "Not set", caption: nil)
+            let saverPlaylist = playlists.playlist(screenSaver.playlistID)
+            WallpaperTile(wallpaper: library.item(screenSaver.currentID) ?? saverPlaylist.flatMap { playlists.wallpapers(in: $0).first },
+                          label: saverPlaylist.map { "Screen Saver · \($0.name)" } ?? "Screen Saver", labelSymbol: "sparkles.tv",
+                          fallbackTitle: "Not set",
+                          caption: saverPlaylist.map { "Playlist · \($0.itemIDs.count) videos" })
         }
     }
 }
@@ -761,6 +791,8 @@ struct WallpaperContextMenu: View {
         Button("Set as Lock Screen") { lockScreen.apply(wallpaper) }
         Button("Set as Screen Saver") { screenSaver.set(wallpaper) }
         Button("Use Everywhere") { desktop.setWallpaper(wallpaper.id); lockScreen.apply(wallpaper); screenSaver.set(wallpaper) }
+        Divider()
+        AddToPlaylistMenu(wallpaper: wallpaper)
         Divider()
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([library.videoURL(wallpaper)]) }
         Button("Remove from Library", role: .destructive) {
@@ -941,6 +973,7 @@ struct InspectorView: View {
 }
 
 struct MenuBarView: View {
+    @EnvironmentObject private var playlists: PlaylistStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var desktop: DesktopController
     @EnvironmentObject private var lockScreen: LockScreenController
@@ -954,8 +987,22 @@ struct MenuBarView: View {
                     HoverPreview(wallpaper: current)
                     LinearGradient(colors: [.clear, .black.opacity(0.6)], startPoint: .center, endPoint: .bottom)
                     HStack {
-                        Text(current.name).font(.headline).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            if let p = playlists.playlist(desktop.playlistID) {
+                                Label(p.name, systemImage: "play.square.stack").font(.caption2.weight(.semibold)).opacity(0.8)
+                            }
+                            Text(current.name).font(.headline).lineLimit(1)
+                        }
                         Spacer()
+                        if desktop.playlistID != nil {
+                            Button { desktop.skip() } label: {
+                                Image(systemName: "forward.fill")
+                                    .frame(width: 30, height: 30)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Next video")
+                        }
                         Button { desktop.togglePause() } label: {
                             Image(systemName: desktop.isUserPaused ? "play.fill" : "pause.fill")
                                 .frame(width: 30, height: 30)
@@ -990,6 +1037,27 @@ struct MenuBarView: View {
                         .help(w.name)
                     }
                 }
+            }
+
+            if !playlists.playlists.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Playlists").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(playlists.playlists.prefix(4)) { p in
+                        Button { desktop.setPlaylist(p) } label: {
+                            HStack {
+                                Image(systemName: desktop.playlistID == p.id ? "play.circle.fill" : "play.circle")
+                                    .foregroundStyle(desktop.playlistID == p.id ? Color.accentColor : .secondary)
+                                Text(p.name).lineLimit(1)
+                                Spacer()
+                                Text("\(p.itemIDs.count)").foregroundStyle(.secondary).monospacedDigit()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(p.itemIDs.isEmpty)
+                    }
+                }
+                .font(.callout)
             }
 
             if let w = library.item(lockScreen.convertingID) {

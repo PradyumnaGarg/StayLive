@@ -9,6 +9,13 @@ struct CatalogEntry: Sendable {
     let thumbnail: URL?
 }
 
+struct CatalogPlaylist: Sendable {
+    let id: UUID
+    let name: String
+    let entryIDs: [UUID]
+    var subcategoryID: String { "\(id.uuidString.prefix(24))\(String(id.uuidString.suffix(12).reversed()))" }
+}
+
 enum AerialCatalog {
     static let categoryID = "054687DD-553F-465C-8E6F-442620FDE9F6"
     static let subcategoryID = "BE2B4D43-BA49-4008-A9F1-A76D05DDAB40"
@@ -17,6 +24,7 @@ enum AerialCatalog {
     static let forceLocalKey = "AerialManifestForceLocal"
     static let overrideKey = "AerialManifestLocalPathOverride"
     static let previousSelectionKey = "previousAppleAerialID"
+    static let playlistMarker = "StayLive playlist"
 
     static var aerials: URL { AerialFiles.wallpaperRoot.appendingPathComponent("aerials") }
     static var appleManifest: URL { aerials.appendingPathComponent("manifest/entries.json") }
@@ -40,13 +48,18 @@ enum AerialCatalog {
         return Set(assets.compactMap { $0["id"] as? String })
     }
 
-    static func sync(_ entries: [CatalogEntry]) throws {
+    static func sync(_ entries: [CatalogEntry], playlists: [CatalogPlaylist] = []) throws {
         let fm = FileManager.default
         guard let base = try JSONSerialization.jsonObject(with: Data(contentsOf: appleManifest)) as? [String: Any] else {
             throw LockScreenError.installFailed("macOS's Aerial list couldn't be read.")
         }
         var json = base
-        var categories = (json["categories"] as? [[String: Any]] ?? []).filter { $0["id"] as? String != categoryID }
+        var categories = (json["categories"] as? [[String: Any]] ?? []).filter {
+            $0["id"] as? String != categoryID && $0["localizedDescriptionKey"] as? String != playlistMarker
+        }
+        let known = Set(entries.map(\.id))
+        let lists = playlists.map { p in CatalogPlaylist(id: p.id, name: p.name, entryIDs: p.entryIDs.filter(known.contains)) }
+            .filter { !$0.entryIDs.isEmpty }
         var assets = (json["assets"] as? [[String: Any]] ?? []).filter { !(($0["categories"] as? [String])?.contains(categoryID) ?? false) }
         let appleIDs = Set(assets.compactMap { $0["id"] as? String })
 
@@ -68,14 +81,35 @@ enum AerialCatalog {
                     "combineVariants": false,
                 ]],
             ], at: 0)
+            for (offset, list) in lists.enumerated() {
+                let representative = list.entryIDs[0].uuidString
+                categories.insert([
+                    "id": list.id.uuidString,
+                    "localizedNameKey": list.name,
+                    "localizedDescriptionKey": playlistMarker,
+                    "preferredOrder": -1,
+                    "previewImage": "https://staylive.local/thumbnails/\(representative).png",
+                    "representativeAssetID": representative,
+                    "subcategories": [[
+                        "id": list.subcategoryID,
+                        "localizedNameKey": list.name,
+                        "localizedDescriptionKey": playlistMarker,
+                        "preferredOrder": 0,
+                        "previewImage": "https://staylive.local/thumbnails/\(representative).png",
+                        "representativeAssetID": representative,
+                        "combineVariants": false,
+                    ]],
+                ], at: 1 + offset)
+            }
             for (index, entry) in entries.enumerated() {
                 let id = entry.id.uuidString
+                let member = lists.filter { $0.entryIDs.contains(entry.id) }
                 assets.insert([
                     "id": id,
                     "accessibilityLabel": entry.name,
                     "localizedNameKey": entry.name,
-                    "categories": [categoryID],
-                    "subcategories": [subcategoryID],
+                    "categories": [categoryID] + member.map(\.id.uuidString),
+                    "subcategories": [subcategoryID] + member.map(\.subcategoryID),
                     "includeInShuffle": true,
                     "showInTopLevel": true,
                     "pointsOfInterest": [String: String](),
