@@ -76,11 +76,20 @@ final class AerialEncoder {
         VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Letterbox)
 
         var readers: [AVAssetReader] = []
-        func makeReader() throws -> AVAssetReaderTrackOutput {
+        let pixelSettings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        ]
+        let upright = track.preferredTransform.isIdentity ? nil : AVMutableVideoComposition(propertiesOf: asset)
+        func makeReader() throws -> AVAssetReaderOutput {
             let reader = try AVAssetReader(asset: asset)
-            let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            ])
+            let out: AVAssetReaderOutput
+            if let upright {
+                let composed = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: pixelSettings)
+                composed.videoComposition = upright
+                out = composed
+            } else {
+                out = AVAssetReaderTrackOutput(track: track, outputSettings: pixelSettings)
+            }
             reader.add(out)
             reader.startReading()
             readers.append(reader)
