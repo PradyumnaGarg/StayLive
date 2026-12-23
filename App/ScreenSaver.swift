@@ -5,6 +5,7 @@ final class ScreenSaverController: ObservableObject {
     static let shared = ScreenSaverController()
 
     @Published private(set) var currentID: UUID?
+    @Published private(set) var playlistID: UUID?
     @Published private(set) var isInstalled = false
     @Published var errorMessage: String?
     @Published var soundEnabled = UserDefaults.standard.bool(forKey: "saverSound") {
@@ -23,6 +24,7 @@ final class ScreenSaverController: ObservableObject {
 
     private init() {
         if let s = UserDefaults.standard.string(forKey: "screenSaverID") { currentID = UUID(uuidString: s) }
+        if let s = UserDefaults.standard.string(forKey: "screenSaverPlaylistID") { playlistID = UUID(uuidString: s) }
         isInstalled = FileManager.default.fileExists(atPath: Self.installedURL.path)
         refreshSelection()
     }
@@ -44,17 +46,11 @@ final class ScreenSaverController: ObservableObject {
 
     func set(_ w: Wallpaper) {
         do {
-            try installBundleIfNeeded()
-            let fm = FileManager.default
-            for old in (try? fm.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil)) ?? []
-            where old.lastPathComponent.hasPrefix("current.") {
-                try? fm.removeItem(at: old)
-            }
-            let name = "current.\(LibraryStore.shared.videoURL(w).pathExtension)"
-            try fm.copyItem(at: LibraryStore.shared.videoURL(w), to: resources.appendingPathComponent(name))
+            try install([w], interval: .afterEach, shuffle: false)
             currentID = w.id
+            playlistID = nil
             UserDefaults.standard.set(w.id.uuidString, forKey: "screenSaverID")
-            try writeSettings(video: name)
+            UserDefaults.standard.removeObject(forKey: "screenSaverPlaylistID")
             refreshSelection()
             ToastCenter.shared.show("Screen saver set to \(w.name)",
                                     message: isSelectedInSystem ? nil : "Pick StayLive in System Settings → Screen Saver to use it.",
@@ -64,14 +60,64 @@ final class ScreenSaverController: ObservableObject {
         }
     }
 
+    func set(_ p: Playlist, announce: Bool = true) {
+        let items = PlaylistStore.shared.wallpapers(in: p)
+        guard !items.isEmpty else { return }
+        do {
+            try install(items, interval: p.changeEvery, shuffle: p.shuffle)
+            currentID = nil
+            playlistID = p.id
+            UserDefaults.standard.removeObject(forKey: "screenSaverID")
+            UserDefaults.standard.set(p.id.uuidString, forKey: "screenSaverPlaylistID")
+            refreshSelection()
+            if announce {
+                ToastCenter.shared.show("Screen saver playing \(p.name)",
+                                        message: isSelectedInSystem ? nil : "Pick StayLive in System Settings → Screen Saver to use it.",
+                                        symbol: "sparkles.tv")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func playlistChanged() {
+        guard let p = PlaylistStore.shared.playlist(playlistID) else { return }
+        if PlaylistStore.shared.wallpapers(in: p).isEmpty { playlistDeleted() } else { set(p, announce: false) }
+    }
+
+    func playlistDeleted() {
+        playlistID = nil
+        UserDefaults.standard.removeObject(forKey: "screenSaverPlaylistID")
+    }
+
+    private func install(_ items: [Wallpaper], interval: ChangeInterval, shuffle: Bool) throws {
+        try installBundleIfNeeded()
+        let fm = FileManager.default
+        for old in (try? fm.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil)) ?? []
+        where old.lastPathComponent.hasPrefix("current.") || old.lastPathComponent.hasPrefix("video-") {
+            try? fm.removeItem(at: old)
+        }
+        var names: [String] = []
+        var durations: [Double] = []
+        for (i, w) in items.enumerated() {
+            let source = LibraryStore.shared.videoURL(w)
+            let name = "video-\(i).\(source.pathExtension)"
+            try fm.copyItem(at: source, to: resources.appendingPathComponent(name))
+            names.append(name)
+            durations.append(w.duration)
+        }
+        try writeSettings(["videos": names, "durations": durations, "interval": interval.rawValue, "shuffle": shuffle])
+    }
+
     func applyVolume() { rewriteSettings() }
 
     func upgradeIfNeeded() {
         guard isInstalled, let embeddedURL,
               Bundle(url: embeddedURL)?.infoDictionary?["CFBundleVersion"] as? String
                 != Bundle(url: Self.installedURL)?.infoDictionary?["CFBundleVersion"] as? String,
-              let w = LibraryStore.shared.item(currentID) else { return }
-        set(w)
+              currentID != nil || playlistID != nil else { return }
+        if let p = PlaylistStore.shared.playlist(playlistID) { set(p, announce: false) }
+        else if let w = LibraryStore.shared.item(currentID) { set(w) }
     }
 
     func openSystemSettings() {
@@ -80,14 +126,16 @@ final class ScreenSaverController: ObservableObject {
 
     private func rewriteSettings() {
         guard isInstalled,
-              let dict = NSDictionary(contentsOf: resources.appendingPathComponent("settings.plist")),
-              let video = dict["video"] as? String else { return }
-        try? writeSettings(video: video)
+              let dict = NSDictionary(contentsOf: resources.appendingPathComponent("settings.plist")) as? [String: Any],
+              dict["videos"] != nil || dict["video"] != nil else { return }
+        try? writeSettings(dict)
     }
 
-    private func writeSettings(video: String) throws {
-        let dict: NSDictionary = ["video": video, "sound": soundEnabled, "volume": volume]
-        try dict.write(to: resources.appendingPathComponent("settings.plist"))
+    private func writeSettings(_ playback: [String: Any]) throws {
+        var dict = playback
+        dict["sound"] = soundEnabled
+        dict["volume"] = volume
+        try (dict as NSDictionary).write(to: resources.appendingPathComponent("settings.plist"))
         try resign()
     }
 
